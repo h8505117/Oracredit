@@ -7,6 +7,12 @@
 (define-constant ERR_INVALID_ACCURACY (err u105))
 (define-constant ERR_ORACLE_INACTIVE (err u106))
 (define-constant ERR_INVALID_RESPONSE_TIME (err u107))
+(define-constant ERR_SUBSCRIPTION_NOT_FOUND (err u108))
+(define-constant ERR_SUBSCRIPTION_EXPIRED (err u109))
+(define-constant ERR_INSUFFICIENT_PAYMENT (err u110))
+(define-constant ERR_SUBSCRIPTION_ALREADY_EXISTS (err u111))
+(define-constant ERR_INVALID_DURATION (err u112))
+(define-constant ERR_INVALID_PRICE (err u113))
 
 (define-constant MIN_SCORE u0)
 (define-constant MAX_SCORE u1000)
@@ -16,9 +22,14 @@
 (define-constant RESPONSE_TIME_WEIGHT u25)
 (define-constant UPTIME_WEIGHT u15)
 (define-constant MAX_RESPONSE_TIME u100)
+(define-constant MIN_SUBSCRIPTION_DURATION u1440)
+(define-constant MAX_SUBSCRIPTION_DURATION u525600)
+(define-constant SUBSCRIPTION_BLOCKS_PER_DAY u144)
 
 (define-data-var next-oracle-id uint u1)
 (define-data-var total-oracles uint u0)
+(define-data-var next-subscription-id uint u1)
+(define-data-var total-subscriptions uint u0)
 
 (define-map oracles
   { oracle-id: uint }
@@ -61,6 +72,47 @@
   }
 )
 
+(define-map oracle-subscription-plans
+  { oracle-id: uint }
+  {
+    daily-price: uint,
+    weekly-price: uint,
+    monthly-price: uint,
+    is-subscription-enabled: bool,
+    max-concurrent-subscribers: uint,
+    current-subscriber-count: uint
+  }
+)
+
+(define-map subscriptions
+  { subscription-id: uint }
+  {
+    subscriber: principal,
+    oracle-id: uint,
+    plan-type: (string-ascii 10),
+    start-block: uint,
+    end-block: uint,
+    price-paid: uint,
+    is-active: bool,
+    auto-renew: bool,
+    renewal-count: uint
+  }
+)
+
+(define-map subscriber-oracle-map
+  { subscriber: principal, oracle-id: uint }
+  { subscription-id: uint }
+)
+
+(define-map oracle-subscribers
+  { oracle-id: uint, subscriber: principal }
+  {
+    subscription-id: uint,
+    total-paid: uint,
+    subscription-start: uint
+  }
+)
+
 (define-public (register-oracle (name (string-ascii 50)))
   (let
     (
@@ -86,6 +138,17 @@
     (map-set oracle-owners { owner: tx-sender } { oracle-id: oracle-id })
     (var-set next-oracle-id (+ oracle-id u1))
     (var-set total-oracles (+ (var-get total-oracles) u1))
+    (map-set oracle-subscription-plans
+      { oracle-id: oracle-id }
+      {
+        daily-price: u0,
+        weekly-price: u0,
+        monthly-price: u0,
+        is-subscription-enabled: false,
+        max-concurrent-subscribers: u0,
+        current-subscriber-count: u0
+      }
+    )
     (ok oracle-id)
   )
 )
@@ -173,6 +236,156 @@
       })
     )
     (ok true)
+  )
+)
+
+(define-public (set-subscription-plan (oracle-id uint) (daily-price uint) (weekly-price uint) (monthly-price uint) (max-subscribers uint))
+  (let
+    (
+      (oracle-data (unwrap! (map-get? oracles { oracle-id: oracle-id }) ERR_ORACLE_NOT_FOUND))
+    )
+    (asserts! (is-eq tx-sender (get owner oracle-data)) ERR_UNAUTHORIZED)
+    (asserts! (get is-active oracle-data) ERR_ORACLE_INACTIVE)
+    (asserts! (> max-subscribers u0) ERR_INVALID_PRICE)
+    (map-set oracle-subscription-plans
+      { oracle-id: oracle-id }
+      {
+        daily-price: daily-price,
+        weekly-price: weekly-price,
+        monthly-price: monthly-price,
+        is-subscription-enabled: true,
+        max-concurrent-subscribers: max-subscribers,
+        current-subscriber-count: u0
+      }
+    )
+    (ok true)
+  )
+)
+
+(define-public (subscribe-to-oracle (oracle-id uint) (plan-type (string-ascii 10)) (duration-blocks uint))
+  (let
+    (
+      (oracle-data (unwrap! (map-get? oracles { oracle-id: oracle-id }) ERR_ORACLE_NOT_FOUND))
+      (subscription-plan (unwrap! (map-get? oracle-subscription-plans { oracle-id: oracle-id }) ERR_ORACLE_NOT_FOUND))
+      (subscription-id (var-get next-subscription-id))
+      (current-block stacks-block-height)
+      (end-block (+ current-block duration-blocks))
+      (price (get-subscription-price plan-type subscription-plan duration-blocks))
+      (existing-subscription (map-get? subscriber-oracle-map { subscriber: tx-sender, oracle-id: oracle-id }))
+    )
+    (asserts! (get is-active oracle-data) ERR_ORACLE_INACTIVE)
+    (asserts! (get is-subscription-enabled subscription-plan) ERR_ORACLE_INACTIVE)
+    (asserts! (is-none existing-subscription) ERR_SUBSCRIPTION_ALREADY_EXISTS)
+    (asserts! (< (get current-subscriber-count subscription-plan) (get max-concurrent-subscribers subscription-plan)) ERR_ORACLE_NOT_FOUND)
+    (asserts! (>= duration-blocks MIN_SUBSCRIPTION_DURATION) ERR_INVALID_DURATION)
+    (asserts! (<= duration-blocks MAX_SUBSCRIPTION_DURATION) ERR_INVALID_DURATION)
+    (asserts! (> price u0) ERR_INVALID_PRICE)
+    (asserts! (>= (stx-get-balance tx-sender) price) ERR_INSUFFICIENT_PAYMENT)
+    (try! (stx-transfer? price tx-sender (get owner oracle-data)))
+    (map-set subscriptions
+      { subscription-id: subscription-id }
+      {
+        subscriber: tx-sender,
+        oracle-id: oracle-id,
+        plan-type: plan-type,
+        start-block: current-block,
+        end-block: end-block,
+        price-paid: price,
+        is-active: true,
+        auto-renew: false,
+        renewal-count: u0
+      }
+    )
+    (map-set subscriber-oracle-map
+      { subscriber: tx-sender, oracle-id: oracle-id }
+      { subscription-id: subscription-id }
+    )
+    (map-set oracle-subscribers
+      { oracle-id: oracle-id, subscriber: tx-sender }
+      {
+        subscription-id: subscription-id,
+        total-paid: price,
+        subscription-start: current-block
+      }
+    )
+    (map-set oracle-subscription-plans
+      { oracle-id: oracle-id }
+      (merge subscription-plan { current-subscriber-count: (+ (get current-subscriber-count subscription-plan) u1) })
+    )
+    (var-set next-subscription-id (+ subscription-id u1))
+    (var-set total-subscriptions (+ (var-get total-subscriptions) u1))
+    (ok subscription-id)
+  )
+)
+
+(define-public (renew-subscription (subscription-id uint) (duration-blocks uint))
+  (let
+    (
+      (subscription-data (unwrap! (map-get? subscriptions { subscription-id: subscription-id }) ERR_SUBSCRIPTION_NOT_FOUND))
+      (oracle-data (unwrap! (map-get? oracles { oracle-id: (get oracle-id subscription-data) }) ERR_ORACLE_NOT_FOUND))
+      (subscription-plan (unwrap! (map-get? oracle-subscription-plans { oracle-id: (get oracle-id subscription-data) }) ERR_ORACLE_NOT_FOUND))
+      (current-block stacks-block-height)
+      (new-end-block (+ (get end-block subscription-data) duration-blocks))
+      (price (get-subscription-price (get plan-type subscription-data) subscription-plan duration-blocks))
+      (current-subscriber-data (unwrap! (map-get? oracle-subscribers { oracle-id: (get oracle-id subscription-data), subscriber: tx-sender }) ERR_SUBSCRIPTION_NOT_FOUND))
+    )
+    (asserts! (is-eq tx-sender (get subscriber subscription-data)) ERR_UNAUTHORIZED)
+    (asserts! (get is-active subscription-data) ERR_SUBSCRIPTION_EXPIRED)
+    (asserts! (get is-active oracle-data) ERR_ORACLE_INACTIVE)
+    (asserts! (>= duration-blocks MIN_SUBSCRIPTION_DURATION) ERR_INVALID_DURATION)
+    (asserts! (<= duration-blocks MAX_SUBSCRIPTION_DURATION) ERR_INVALID_DURATION)
+    (asserts! (> price u0) ERR_INVALID_PRICE)
+    (asserts! (>= (stx-get-balance tx-sender) price) ERR_INSUFFICIENT_PAYMENT)
+    (try! (stx-transfer? price tx-sender (get owner oracle-data)))
+    (map-set subscriptions
+      { subscription-id: subscription-id }
+      (merge subscription-data {
+        end-block: new-end-block,
+        renewal-count: (+ (get renewal-count subscription-data) u1)
+      })
+    )
+    (map-set oracle-subscribers
+      { oracle-id: (get oracle-id subscription-data), subscriber: tx-sender }
+      (merge current-subscriber-data {
+        total-paid: (+ (get total-paid current-subscriber-data) price)
+      })
+    )
+    (ok true)
+  )
+)
+
+(define-public (cancel-subscription (subscription-id uint))
+  (let
+    (
+      (subscription-data (unwrap! (map-get? subscriptions { subscription-id: subscription-id }) ERR_SUBSCRIPTION_NOT_FOUND))
+      (subscription-plan (unwrap! (map-get? oracle-subscription-plans { oracle-id: (get oracle-id subscription-data) }) ERR_ORACLE_NOT_FOUND))
+    )
+    (asserts! (is-eq tx-sender (get subscriber subscription-data)) ERR_UNAUTHORIZED)
+    (asserts! (get is-active subscription-data) ERR_SUBSCRIPTION_EXPIRED)
+    (map-set subscriptions
+      { subscription-id: subscription-id }
+      (merge subscription-data { is-active: false })
+    )
+    (map-delete subscriber-oracle-map { subscriber: tx-sender, oracle-id: (get oracle-id subscription-data) })
+    (map-delete oracle-subscribers { oracle-id: (get oracle-id subscription-data), subscriber: tx-sender })
+    (map-set oracle-subscription-plans
+      { oracle-id: (get oracle-id subscription-data) }
+      (merge subscription-plan { current-subscriber-count: (- (get current-subscriber-count subscription-plan) u1) })
+    )
+    (ok true)
+  )
+)
+
+(define-private (get-subscription-price (plan-type (string-ascii 10)) (subscription-plan (tuple (daily-price uint) (weekly-price uint) (monthly-price uint) (is-subscription-enabled bool) (max-concurrent-subscribers uint) (current-subscriber-count uint))) (duration-blocks uint))
+  (if (is-eq plan-type "daily")
+    (/ (* (get daily-price subscription-plan) duration-blocks) SUBSCRIPTION_BLOCKS_PER_DAY)
+    (if (is-eq plan-type "weekly")
+      (/ (* (get weekly-price subscription-plan) duration-blocks) (* SUBSCRIPTION_BLOCKS_PER_DAY u7))
+      (if (is-eq plan-type "monthly")
+        (/ (* (get monthly-price subscription-plan) duration-blocks) (* SUBSCRIPTION_BLOCKS_PER_DAY u30))
+        u0
+      )
+    )
   )
 )
 
@@ -287,5 +500,56 @@
   (match (map-get? oracles { oracle-id: oracle-id })
     oracle-data (get reputation-score oracle-data)
     u0
+  )
+)
+
+(define-read-only (get-subscription-plan (oracle-id uint))
+  (map-get? oracle-subscription-plans { oracle-id: oracle-id })
+)
+
+(define-read-only (get-subscription-info (subscription-id uint))
+  (map-get? subscriptions { subscription-id: subscription-id })
+)
+
+(define-read-only (get-subscriber-subscription (subscriber principal) (oracle-id uint))
+  (match (map-get? subscriber-oracle-map { subscriber: subscriber, oracle-id: oracle-id })
+    subscription-record (map-get? subscriptions { subscription-id: (get subscription-id subscription-record) })
+    none
+  )
+)
+
+(define-read-only (is-subscription-active (subscription-id uint))
+  (match (map-get? subscriptions { subscription-id: subscription-id })
+    subscription-data (and (get is-active subscription-data) (> (get end-block subscription-data) stacks-block-height))
+    false
+  )
+)
+
+(define-read-only (get-oracle-subscriber-info (oracle-id uint) (subscriber principal))
+  (map-get? oracle-subscribers { oracle-id: oracle-id, subscriber: subscriber })
+)
+
+(define-read-only (get-total-subscriptions)
+  (var-get total-subscriptions)
+)
+
+(define-read-only (get-next-subscription-id)
+  (var-get next-subscription-id)
+)
+
+(define-read-only (calculate-subscription-cost (oracle-id uint) (plan-type (string-ascii 10)) (duration-blocks uint))
+  (match (map-get? oracle-subscription-plans { oracle-id: oracle-id })
+    subscription-plan (get-subscription-price plan-type subscription-plan duration-blocks)
+    u0
+  )
+)
+
+(define-read-only (is-subscription-available (oracle-id uint))
+  (match (map-get? oracle-subscription-plans { oracle-id: oracle-id })
+    subscription-plan (and 
+      (get is-subscription-enabled subscription-plan)
+      (< (get current-subscriber-count subscription-plan) (get max-concurrent-subscribers subscription-plan))
+    )
+    false
   )
 )
