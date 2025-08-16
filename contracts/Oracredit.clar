@@ -13,6 +13,12 @@
 (define-constant ERR_SUBSCRIPTION_ALREADY_EXISTS (err u111))
 (define-constant ERR_INVALID_DURATION (err u112))
 (define-constant ERR_INVALID_PRICE (err u113))
+(define-constant ERR_INSUFFICIENT_BOND (err u114))
+(define-constant ERR_BOND_NOT_FOUND (err u115))
+(define-constant ERR_BOND_LOCKED (err u116))
+(define-constant ERR_INVALID_BOND_AMOUNT (err u117))
+(define-constant ERR_SLASHING_NOT_ALLOWED (err u118))
+(define-constant ERR_WITHDRAWAL_TOO_EARLY (err u119))
 
 (define-constant MIN_SCORE u0)
 (define-constant MAX_SCORE u1000)
@@ -25,11 +31,19 @@
 (define-constant MIN_SUBSCRIPTION_DURATION u1440)
 (define-constant MAX_SUBSCRIPTION_DURATION u525600)
 (define-constant SUBSCRIPTION_BLOCKS_PER_DAY u144)
+(define-constant MIN_BOND_AMOUNT u1000000)
+(define-constant SLASHING_ACCURACY_THRESHOLD u300)
+(define-constant SLASHING_UPTIME_THRESHOLD u300)
+(define-constant SLASHING_RATE u100)
+(define-constant REWARD_RATE u50)
+(define-constant BOND_LOCK_PERIOD u1440)
+(define-constant PERFORMANCE_EVALUATION_PERIOD u288)
 
 (define-data-var next-oracle-id uint u1)
 (define-data-var total-oracles uint u0)
 (define-data-var next-subscription-id uint u1)
 (define-data-var total-subscriptions uint u0)
+(define-data-var total-bonded-amount uint u0)
 
 (define-map oracles
   { oracle-id: uint }
@@ -113,6 +127,30 @@
   }
 )
 
+(define-map oracle-bonds
+  { oracle-id: uint }
+  {
+    bonded-amount: uint,
+    lock-end-block: uint,
+    total-slashed: uint,
+    total-rewarded: uint,
+    last-evaluation-block: uint,
+    pending-withdrawal: uint,
+    is-bond-active: bool
+  }
+)
+
+(define-map bond-performance-history
+  { oracle-id: uint, evaluation-block: uint }
+  {
+    accuracy-score: uint,
+    uptime-score: uint,
+    slash-amount: uint,
+    reward-amount: uint,
+    final-bond-amount: uint
+  }
+)
+
 (define-public (register-oracle (name (string-ascii 50)))
   (let
     (
@@ -147,6 +185,18 @@
         is-subscription-enabled: false,
         max-concurrent-subscribers: u0,
         current-subscriber-count: u0
+      }
+    )
+    (map-set oracle-bonds
+      { oracle-id: oracle-id }
+      {
+        bonded-amount: u0,
+        lock-end-block: u0,
+        total-slashed: u0,
+        total-rewarded: u0,
+        last-evaluation-block: current-block,
+        pending-withdrawal: u0,
+        is-bond-active: false
       }
     )
     (ok oracle-id)
@@ -376,6 +426,149 @@
   )
 )
 
+(define-public (deposit-bond (oracle-id uint) (bond-amount uint))
+  (let
+    (
+      (oracle-data (unwrap! (map-get? oracles { oracle-id: oracle-id }) ERR_ORACLE_NOT_FOUND))
+      (bond-data (unwrap! (map-get? oracle-bonds { oracle-id: oracle-id }) ERR_BOND_NOT_FOUND))
+      (current-block stacks-block-height)
+      (new-lock-end (+ current-block BOND_LOCK_PERIOD))
+      (new-bonded-amount (+ (get bonded-amount bond-data) bond-amount))
+    )
+    (asserts! (is-eq tx-sender (get owner oracle-data)) ERR_UNAUTHORIZED)
+    (asserts! (get is-active oracle-data) ERR_ORACLE_INACTIVE)
+    (asserts! (>= bond-amount MIN_BOND_AMOUNT) ERR_INVALID_BOND_AMOUNT)
+    (asserts! (>= (stx-get-balance tx-sender) bond-amount) ERR_INSUFFICIENT_PAYMENT)
+    (try! (stx-transfer? bond-amount tx-sender (as-contract tx-sender)))
+    (map-set oracle-bonds
+      { oracle-id: oracle-id }
+      (merge bond-data {
+        bonded-amount: new-bonded-amount,
+        lock-end-block: new-lock-end,
+        is-bond-active: true
+      })
+    )
+    (var-set total-bonded-amount (+ (var-get total-bonded-amount) bond-amount))
+    (ok true)
+  )
+)
+
+(define-public (withdraw-bond (oracle-id uint) (withdraw-amount uint))
+  (let
+    (
+      (oracle-data (unwrap! (map-get? oracles { oracle-id: oracle-id }) ERR_ORACLE_NOT_FOUND))
+      (bond-data (unwrap! (map-get? oracle-bonds { oracle-id: oracle-id }) ERR_BOND_NOT_FOUND))
+      (current-block stacks-block-height)
+      (available-amount (- (get bonded-amount bond-data) (get pending-withdrawal bond-data)))
+    )
+    (asserts! (is-eq tx-sender (get owner oracle-data)) ERR_UNAUTHORIZED)
+    (asserts! (get is-bond-active bond-data) ERR_BOND_NOT_FOUND)
+    (asserts! (> current-block (get lock-end-block bond-data)) ERR_WITHDRAWAL_TOO_EARLY)
+    (asserts! (<= withdraw-amount available-amount) ERR_INSUFFICIENT_BOND)
+    (asserts! (>= available-amount withdraw-amount) ERR_INSUFFICIENT_BOND)
+    (try! (as-contract (stx-transfer? withdraw-amount tx-sender (get owner oracle-data))))
+    (map-set oracle-bonds
+      { oracle-id: oracle-id }
+      (merge bond-data {
+        bonded-amount: (- (get bonded-amount bond-data) withdraw-amount),
+        is-bond-active: (> (- (get bonded-amount bond-data) withdraw-amount) u0)
+      })
+    )
+    (var-set total-bonded-amount (- (var-get total-bonded-amount) withdraw-amount))
+    (ok true)
+  )
+)
+
+(define-public (evaluate-oracle-performance (oracle-id uint))
+  (let
+    (
+      (oracle-data (unwrap! (map-get? oracles { oracle-id: oracle-id }) ERR_ORACLE_NOT_FOUND))
+      (bond-data (unwrap! (map-get? oracle-bonds { oracle-id: oracle-id }) ERR_BOND_NOT_FOUND))
+      (current-block stacks-block-height)
+      (blocks-since-last-eval (- current-block (get last-evaluation-block bond-data)))
+      (accuracy-score (calculate-accuracy-score oracle-data))
+      (uptime-score (calculate-uptime-score oracle-data))
+      (slash-amount (calculate-slash-amount bond-data accuracy-score uptime-score))
+      (reward-amount (calculate-reward-amount bond-data accuracy-score uptime-score))
+      (net-adjustment (if (> slash-amount reward-amount) (- slash-amount reward-amount) (- reward-amount slash-amount)))
+      (is-slash (> slash-amount reward-amount))
+      (new-bonded-amount (if is-slash 
+        (if (> net-adjustment (get bonded-amount bond-data)) u0 (- (get bonded-amount bond-data) net-adjustment))
+        (+ (get bonded-amount bond-data) net-adjustment)
+      ))
+    )
+    (asserts! (get is-bond-active bond-data) ERR_BOND_NOT_FOUND)
+    (asserts! (>= blocks-since-last-eval PERFORMANCE_EVALUATION_PERIOD) ERR_SLASHING_NOT_ALLOWED)
+    (asserts! (get is-active oracle-data) ERR_ORACLE_INACTIVE)
+    (map-set bond-performance-history
+      { oracle-id: oracle-id, evaluation-block: current-block }
+      {
+        accuracy-score: accuracy-score,
+        uptime-score: uptime-score,
+        slash-amount: (if is-slash net-adjustment u0),
+        reward-amount: (if is-slash u0 net-adjustment),
+        final-bond-amount: new-bonded-amount
+      }
+    )
+    (map-set oracle-bonds
+      { oracle-id: oracle-id }
+      (merge bond-data {
+        bonded-amount: new-bonded-amount,
+        total-slashed: (+ (get total-slashed bond-data) (if is-slash net-adjustment u0)),
+        total-rewarded: (+ (get total-rewarded bond-data) (if is-slash u0 net-adjustment)),
+        last-evaluation-block: current-block,
+        is-bond-active: (> new-bonded-amount u0)
+      })
+    )
+    (if is-slash
+      (var-set total-bonded-amount (- (var-get total-bonded-amount) net-adjustment))
+      (var-set total-bonded-amount (+ (var-get total-bonded-amount) net-adjustment))
+    )
+    (ok { slashed: is-slash, amount: net-adjustment })
+  )
+)
+
+(define-public (force-slash-oracle (oracle-id uint) (slash-amount uint))
+  (let
+    (
+      (oracle-data (unwrap! (map-get? oracles { oracle-id: oracle-id }) ERR_ORACLE_NOT_FOUND))
+      (bond-data (unwrap! (map-get? oracle-bonds { oracle-id: oracle-id }) ERR_BOND_NOT_FOUND))
+      (current-block stacks-block-height)
+      (new-bonded-amount (if (> slash-amount (get bonded-amount bond-data)) u0 (- (get bonded-amount bond-data) slash-amount)))
+    )
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_UNAUTHORIZED)
+    (asserts! (get is-bond-active bond-data) ERR_BOND_NOT_FOUND)
+    (asserts! (<= slash-amount (get bonded-amount bond-data)) ERR_INSUFFICIENT_BOND)
+    (map-set oracle-bonds
+      { oracle-id: oracle-id }
+      (merge bond-data {
+        bonded-amount: new-bonded-amount,
+        total-slashed: (+ (get total-slashed bond-data) slash-amount),
+        is-bond-active: (> new-bonded-amount u0)
+      })
+    )
+    (var-set total-bonded-amount (- (var-get total-bonded-amount) slash-amount))
+    (ok true)
+  )
+)
+
+(define-private (calculate-slash-amount (bond-data (tuple (bonded-amount uint) (lock-end-block uint) (total-slashed uint) (total-rewarded uint) (last-evaluation-block uint) (pending-withdrawal uint) (is-bond-active bool))) (accuracy uint) (uptime uint))
+  (let
+    (
+      (accuracy-penalty (if (< accuracy SLASHING_ACCURACY_THRESHOLD) (/ (* (get bonded-amount bond-data) SLASHING_RATE) u1000) u0))
+      (uptime-penalty (if (< uptime SLASHING_UPTIME_THRESHOLD) (/ (* (get bonded-amount bond-data) SLASHING_RATE) u1000) u0))
+    )
+    (+ accuracy-penalty uptime-penalty)
+  )
+)
+
+(define-private (calculate-reward-amount (bond-data (tuple (bonded-amount uint) (lock-end-block uint) (total-slashed uint) (total-rewarded uint) (last-evaluation-block uint) (pending-withdrawal uint) (is-bond-active bool))) (accuracy uint) (uptime uint))
+  (if (and (> accuracy u800) (> uptime u800))
+    (/ (* (get bonded-amount bond-data) REWARD_RATE) u1000)
+    u0
+  )
+)
+
 (define-private (get-subscription-price (plan-type (string-ascii 10)) (subscription-plan (tuple (daily-price uint) (weekly-price uint) (monthly-price uint) (is-subscription-enabled bool) (max-concurrent-subscribers uint) (current-subscriber-count uint))) (duration-blocks uint))
   (if (is-eq plan-type "daily")
     (/ (* (get daily-price subscription-plan) duration-blocks) SUBSCRIPTION_BLOCKS_PER_DAY)
@@ -553,3 +746,75 @@
     false
   )
 )
+
+(define-read-only (get-oracle-bond-info (oracle-id uint))
+  (map-get? oracle-bonds { oracle-id: oracle-id })
+)
+
+(define-read-only (get-bond-performance-history (oracle-id uint) (evaluation-block uint))
+  (map-get? bond-performance-history { oracle-id: oracle-id, evaluation-block: evaluation-block })
+)
+
+(define-read-only (calculate-oracle-risk-score (oracle-id uint))
+  (match (map-get? oracle-bonds { oracle-id: oracle-id })
+    bond-data (let
+      (
+        (bonded-amount (get bonded-amount bond-data))
+        (total-slashed (get total-slashed bond-data))
+        (total-rewarded (get total-rewarded bond-data))
+        (slash-rate (if (> bonded-amount u0) (/ (* total-slashed u1000) bonded-amount) u0))
+      )
+      (if (> slash-rate u500) u0 (- u1000 slash-rate))
+    )
+    u0
+  )
+)
+
+(define-read-only (get-total-bonded-amount)
+  (var-get total-bonded-amount)
+)
+
+(define-read-only (is-bond-locked (oracle-id uint))
+  (match (map-get? oracle-bonds { oracle-id: oracle-id })
+    bond-data (> (get lock-end-block bond-data) stacks-block-height)
+    false
+  )
+)
+
+(define-read-only (get-bond-withdrawal-time (oracle-id uint))
+  (match (map-get? oracle-bonds { oracle-id: oracle-id })
+    bond-data (get lock-end-block bond-data)
+    u0
+  )
+)
+
+(define-read-only (calculate-potential-slash (oracle-id uint))
+  (match (map-get? oracles { oracle-id: oracle-id })
+    oracle-data (match (map-get? oracle-bonds { oracle-id: oracle-id })
+      bond-data (let
+        (
+          (accuracy-score (calculate-accuracy-score oracle-data))
+          (uptime-score (calculate-uptime-score oracle-data))
+        )
+        (calculate-slash-amount bond-data accuracy-score uptime-score)
+      )
+      u0
+    )
+    u0
+  )
+)
+
+(define-read-only (get-oracle-bond-status (oracle-id uint))
+  (match (map-get? oracle-bonds { oracle-id: oracle-id })
+    bond-data (some {
+      bonded: (get bonded-amount bond-data),
+      locked: (> (get lock-end-block bond-data) stacks-block-height),
+      active: (get is-bond-active bond-data),
+      slashed: (get total-slashed bond-data),
+      rewarded: (get total-rewarded bond-data)
+    })
+    none
+  )
+)
+
+
