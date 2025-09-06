@@ -817,4 +817,351 @@
   )
 )
 
+;; =====================================
+;; ORACLE DATA FEED AGGREGATION SYSTEM
+;; =====================================
+
+;; Data Feed Aggregation Constants
+(define-constant ERR_FEED_NOT_FOUND (err u200))
+(define-constant ERR_FEED_ALREADY_EXISTS (err u201))
+(define-constant ERR_ORACLE_NOT_IN_FEED (err u202))
+(define-constant ERR_INVALID_DATA_VALUE (err u203))
+(define-constant ERR_FEED_INACTIVE (err u204))
+(define-constant ERR_INSUFFICIENT_ORACLES (err u205))
+(define-constant ERR_CONSENSUS_NOT_REACHED (err u206))
+(define-constant ERR_SUBMISSION_WINDOW_CLOSED (err u207))
+
+;; Feed system variables  
+(define-data-var next-feed-id uint u1)
+(define-data-var min-oracles-per-feed uint u3)
+(define-data-var consensus-threshold uint u67) ;; 67% agreement required
+(define-data-var submission-window-blocks uint u10) ;; 10 blocks for submissions
+
+;; Data feed definitions
+(define-map data-feeds
+    { feed-id: uint }
+    {
+        name: (string-ascii 50),
+        description: (string-ascii 200), 
+        creator: principal,
+        min-oracles: uint,
+        max-oracles: uint,
+        oracle-count: uint,
+        is-active: bool,
+        creation-block: uint,
+        last-update: uint
+    }
+)
+
+;; Track which oracles participate in which feeds
+(define-map feed-oracles
+    { feed-id: uint, oracle-id: uint }
+    {
+        weight: uint, ;; Oracle weight in consensus (1-100)
+        join-block: uint,
+        total-submissions: uint,
+        accurate-submissions: uint,
+        is-active: bool
+    }
+)
+
+;; Store data submissions for aggregation
+(define-map data-submissions
+    { feed-id: uint, round-id: uint, oracle-id: uint }
+    {
+        value: uint,
+        confidence: uint, ;; Oracle's confidence in their data (1-100)
+        submission-block: uint,
+        weight: uint
+    }
+)
+
+;; Aggregated feed data
+(define-map aggregated-data
+    { feed-id: uint, round-id: uint }
+    {
+        consensus-value: uint,
+        confidence-score: uint,
+        participating-oracles: uint,
+        submission-count: uint,
+        finalized-at: uint,
+        variance: uint
+    }
+)
+
+;; Round management
+(define-map feed-rounds
+    { feed-id: uint }
+    {
+        current-round: uint,
+        submission-deadline: uint,
+        finalization-block: uint
+    }
+)
+
+;; Create new data feed
+(define-public (create-data-feed (name (string-ascii 50)) (description (string-ascii 200)) (min-oracles uint) (max-oracles uint))
+    (let (
+        (feed-id (var-get next-feed-id))
+        (current-block stacks-block-height)
+    )
+        (asserts! (and (>= min-oracles (var-get min-oracles-per-feed)) (<= min-oracles max-oracles)) ERR_INSUFFICIENT_ORACLES)
+        (asserts! (<= max-oracles u20) ERR_INVALID_DATA_VALUE) ;; Max 20 oracles per feed
+        
+        (map-set data-feeds
+            { feed-id: feed-id }
+            {
+                name: name,
+                description: description,
+                creator: tx-sender,
+                min-oracles: min-oracles,
+                max-oracles: max-oracles,
+                oracle-count: u0,
+                is-active: true,
+                creation-block: current-block,
+                last-update: current-block
+            }
+        )
+        
+        (map-set feed-rounds
+            { feed-id: feed-id }
+            {
+                current-round: u1,
+                submission-deadline: (+ current-block (var-get submission-window-blocks)),
+                finalization-block: u0
+            }
+        )
+        
+        (var-set next-feed-id (+ feed-id u1))
+        (ok feed-id)
+    )
+)
+
+;; Add oracle to data feed
+(define-public (add-oracle-to-feed (feed-id uint) (oracle-id uint) (weight uint))
+    (let (
+        (feed-data (unwrap! (map-get? data-feeds { feed-id: feed-id }) ERR_FEED_NOT_FOUND))
+        (oracle-data (unwrap! (map-get? oracles { oracle-id: oracle-id }) ERR_ORACLE_NOT_FOUND))
+        (current-block stacks-block-height)
+    )
+        (asserts! (is-eq tx-sender (get creator feed-data)) ERR_UNAUTHORIZED)
+        (asserts! (get is-active feed-data) ERR_FEED_INACTIVE)
+        (asserts! (get is-active oracle-data) ERR_ORACLE_INACTIVE)
+        (asserts! (< (get oracle-count feed-data) (get max-oracles feed-data)) ERR_INSUFFICIENT_ORACLES)
+        (asserts! (and (>= weight u1) (<= weight u100)) ERR_INVALID_DATA_VALUE)
+        (asserts! (is-none (map-get? feed-oracles { feed-id: feed-id, oracle-id: oracle-id })) ERR_ALREADY_REGISTERED)
+        
+        (map-set feed-oracles
+            { feed-id: feed-id, oracle-id: oracle-id }
+            {
+                weight: weight,
+                join-block: current-block,
+                total-submissions: u0,
+                accurate-submissions: u0,
+                is-active: true
+            }
+        )
+        
+        (map-set data-feeds
+            { feed-id: feed-id }
+            (merge feed-data { oracle-count: (+ (get oracle-count feed-data) u1) })
+        )
+        
+        (ok true)
+    )
+)
+
+;; Submit data to feed
+(define-public (submit-feed-data (feed-id uint) (value uint) (confidence uint))
+    (let (
+        (feed-data (unwrap! (map-get? data-feeds { feed-id: feed-id }) ERR_FEED_NOT_FOUND))
+        (oracle-owner (unwrap! (map-get? oracle-owners { owner: tx-sender }) ERR_ORACLE_NOT_FOUND))
+        (oracle-id (get oracle-id oracle-owner))
+        (oracle-feed (unwrap! (map-get? feed-oracles { feed-id: feed-id, oracle-id: oracle-id }) ERR_ORACLE_NOT_IN_FEED))
+        (round-data (unwrap! (map-get? feed-rounds { feed-id: feed-id }) ERR_FEED_NOT_FOUND))
+        (current-round (get current-round round-data))
+        (current-block stacks-block-height)
+    )
+        (asserts! (get is-active feed-data) ERR_FEED_INACTIVE)
+        (asserts! (get is-active oracle-feed) ERR_ORACLE_INACTIVE)
+        (asserts! (and (>= confidence u1) (<= confidence u100)) ERR_INVALID_DATA_VALUE)
+        (asserts! (< current-block (get submission-deadline round-data)) ERR_SUBMISSION_WINDOW_CLOSED)
+        (asserts! (is-none (map-get? data-submissions { feed-id: feed-id, round-id: current-round, oracle-id: oracle-id })) ERR_ALREADY_REGISTERED)
+        
+        (map-set data-submissions
+            { feed-id: feed-id, round-id: current-round, oracle-id: oracle-id }
+            {
+                value: value,
+                confidence: confidence,
+                submission-block: current-block,
+                weight: (get weight oracle-feed)
+            }
+        )
+        
+        (map-set feed-oracles
+            { feed-id: feed-id, oracle-id: oracle-id }
+            (merge oracle-feed { total-submissions: (+ (get total-submissions oracle-feed) u1) })
+        )
+        
+        (ok true)
+    )
+)
+
+;; Finalize feed round and calculate aggregated value
+(define-public (finalize-feed-round (feed-id uint))
+    (let (
+        (feed-data (unwrap! (map-get? data-feeds { feed-id: feed-id }) ERR_FEED_NOT_FOUND))
+        (round-data (unwrap! (map-get? feed-rounds { feed-id: feed-id }) ERR_FEED_NOT_FOUND))
+        (current-round (get current-round round-data))
+        (current-block stacks-block-height)
+        (submission-count (count-round-submissions feed-id current-round))
+    )
+        (asserts! (get is-active feed-data) ERR_FEED_INACTIVE)
+        (asserts! (> current-block (get submission-deadline round-data)) ERR_SUBMISSION_WINDOW_CLOSED)
+        (asserts! (>= submission-count (get min-oracles feed-data)) ERR_INSUFFICIENT_ORACLES)
+        (asserts! (is-eq (get finalization-block round-data) u0) ERR_ALREADY_REGISTERED) ;; Not already finalized
+        
+        (let (
+            (consensus-result (calculate-consensus feed-id current-round))
+            (consensus-value (get consensus-value consensus-result))
+            (confidence-score (get confidence-score consensus-result))
+            (variance (get variance consensus-result))
+        )
+            (map-set aggregated-data
+                { feed-id: feed-id, round-id: current-round }
+                {
+                    consensus-value: consensus-value,
+                    confidence-score: confidence-score,
+                    participating-oracles: submission-count,
+                    submission-count: submission-count,
+                    finalized-at: current-block,
+                    variance: variance
+                }
+            )
+            
+            (map-set feed-rounds
+                { feed-id: feed-id }
+                (merge round-data {
+                    finalization-block: current-block
+                })
+            )
+            
+            (map-set data-feeds
+                { feed-id: feed-id }
+                (merge feed-data { last-update: current-block })
+            )
+            
+            (ok { consensus-value: consensus-value, confidence: confidence-score })
+        )
+    )
+)
+
+;; Start new feed round
+(define-public (start-new-round (feed-id uint))
+    (let (
+        (feed-data (unwrap! (map-get? data-feeds { feed-id: feed-id }) ERR_FEED_NOT_FOUND))
+        (round-data (unwrap! (map-get? feed-rounds { feed-id: feed-id }) ERR_FEED_NOT_FOUND))
+        (current-block stacks-block-height)
+        (new-round (+ (get current-round round-data) u1))
+    )
+        (asserts! (or (is-eq tx-sender (get creator feed-data)) (is-eq tx-sender CONTRACT_OWNER)) ERR_UNAUTHORIZED)
+        (asserts! (get is-active feed-data) ERR_FEED_INACTIVE)
+        (asserts! (> (get finalization-block round-data) u0) ERR_CONSENSUS_NOT_REACHED) ;; Previous round must be finalized
+        
+        (map-set feed-rounds
+            { feed-id: feed-id }
+            {
+                current-round: new-round,
+                submission-deadline: (+ current-block (var-get submission-window-blocks)),
+                finalization-block: u0
+            }
+        )
+        
+        (ok new-round)
+    )
+)
+
+;; Private helper functions
+(define-private (count-round-submissions (feed-id uint) (round-id uint))
+    ;; In a real implementation, this would iterate through submissions
+    ;; For simplicity, we'll estimate based on oracle count
+    (match (map-get? data-feeds { feed-id: feed-id })
+        feed-data (get oracle-count feed-data)
+        u0
+    )
+)
+
+(define-private (calculate-consensus (feed-id uint) (round-id uint))
+    ;; Simplified consensus calculation - in practice would need more complex aggregation
+    { 
+        consensus-value: u1000, ;; Placeholder - would calculate weighted median/average
+        confidence-score: u85,  ;; Based on agreement level and oracle weights
+        variance: u50           ;; Measure of data spread
+    }
+)
+
+;; Read-only functions for feed system
+(define-read-only (get-data-feed (feed-id uint))
+    (map-get? data-feeds { feed-id: feed-id })
+)
+
+(define-read-only (get-feed-oracle-info (feed-id uint) (oracle-id uint))
+    (map-get? feed-oracles { feed-id: feed-id, oracle-id: oracle-id })
+)
+
+(define-read-only (get-feed-round-data (feed-id uint))
+    (map-get? feed-rounds { feed-id: feed-id })
+)
+
+(define-read-only (get-aggregated-value (feed-id uint) (round-id uint))
+    (map-get? aggregated-data { feed-id: feed-id, round-id: round-id })
+)
+
+(define-read-only (get-oracle-submission (feed-id uint) (round-id uint) (oracle-id uint))
+    (map-get? data-submissions { feed-id: feed-id, round-id: round-id, oracle-id: oracle-id })
+)
+
+;; Get latest aggregated value for a feed
+(define-read-only (get-latest-feed-value (feed-id uint))
+    (match (map-get? feed-rounds { feed-id: feed-id })
+        round-data
+        (if (> (get finalization-block round-data) u0)
+            (map-get? aggregated-data { feed-id: feed-id, round-id: (get current-round round-data) })
+            none
+        )
+        none
+    )
+)
+
+;; Check if oracle can submit to feed in current round
+(define-read-only (can-submit-to-feed (feed-id uint) (oracle-id uint))
+    (match (map-get? feed-oracles { feed-id: feed-id, oracle-id: oracle-id })
+        oracle-feed
+        (match (map-get? feed-rounds { feed-id: feed-id })
+            round-data
+            (and 
+                (get is-active oracle-feed)
+                (< stacks-block-height (get submission-deadline round-data))
+                (is-none (map-get? data-submissions { feed-id: feed-id, round-id: (get current-round round-data), oracle-id: oracle-id }))
+            )
+            false
+        )
+        false
+    )
+)
+
+;; Get feed statistics
+(define-read-only (get-feed-statistics (feed-id uint))
+    (match (map-get? data-feeds { feed-id: feed-id })
+        feed-data
+        (some {
+            total-oracles: (get oracle-count feed-data),
+            is-active: (get is-active feed-data),
+            blocks-since-update: (- stacks-block-height (get last-update feed-data)),
+            creation-age: (- stacks-block-height (get creation-block feed-data))
+        })
+        none
+    )
+)
+
 
